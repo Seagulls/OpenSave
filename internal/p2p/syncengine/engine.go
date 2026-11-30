@@ -130,6 +130,8 @@ type Engine struct {
 	// on this device right now (settle.go).
 	settleMu sync.Mutex
 	gates    map[string]*saveGate
+	// Protected by mu, alongside activeSyncs/pendingSyncs/followUps.
+	topologyMutations map[string]bool
 	// writtenAt is when a sync last stopped writing each game (BeingWritten).
 	writtenAt map[string]time.Time
 	// servedMu guards served: the save states this device recently handed
@@ -263,12 +265,53 @@ func (e *Engine) SyncBusy(gameID string) bool {
 	return e.activeSyncs[gameID] || e.pendingSyncs[gameID] || e.followUps[gameID] > 0
 }
 
+func (e *Engine) launchQueuedSync(gameID string, peers []Peer) {
+	e.Log("info", fmt.Sprintf("running queued follow-up sync for %s", gameID))
+	go func() {
+		defer func() {
+			e.mu.Lock()
+			if e.followUps[gameID]--; e.followUps[gameID] <= 0 {
+				delete(e.followUps, gameID)
+			}
+			e.mu.Unlock()
+		}()
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		defer cancel()
+		if e.OnlinePeers != nil {
+			peers = e.OnlinePeers()
+		}
+		if len(peers) == 0 {
+			e.Log("warn", fmt.Sprintf(
+				"queued follow-up sync for %s found no reachable devices — "+
+					"it will go out on the next sync", gameID))
+			return
+		}
+		if _, err := e.SyncGame(ctx, gameID, peers); err != nil {
+			e.Log("warn", fmt.Sprintf("queued follow-up sync for %s: %v", gameID, err))
+		}
+	}()
+}
+
 func (e *Engine) SyncGame(ctx context.Context, gameID string, onlinePeers []Peer) (map[string]Result, error) {
 	// Every sync this device starts comes through here — a watched change, a
 	// peer coming online, the periodic reconcile, a sync asked for by hand or
 	// by a peer — so this is the one place a pause has to stop them.
 	if e.Paused != nil && e.Paused() {
 		return nil, ErrPaused
+	}
+	// A topology reservation excludes new syncs; queue their intent
+	// before checking hold state to avoid waiting behind the write gate.
+	e.mu.Lock()
+	topologyChanging := e.topologyMutations[gameID]
+	if topologyChanging {
+		if e.pendingSyncs == nil {
+			e.pendingSyncs = make(map[string]bool)
+		}
+		e.pendingSyncs[gameID] = true
+	}
+	e.mu.Unlock()
+	if topologyChanging {
+		return nil, ErrSyncQueued
 	}
 	// A game being played here is synced when the session ends (playing.go).
 	if e.PlayingHere(gameID) {
@@ -278,12 +321,34 @@ func (e *Engine) SyncGame(ctx context.Context, gameID string, onlinePeers []Peer
 	// meant (hold.go).
 	held, err := e.checkHoldSettled(ctx, gameID)
 	if err != nil && errors.Is(err, ErrSettling) {
+		// Topology may have started AFTER the early admission check and
+		// blocked the hold reader. Preserve the sync request for replay.
+		e.mu.Lock()
+		changing := e.topologyMutations[gameID]
+		if changing {
+			if e.pendingSyncs == nil {
+				e.pendingSyncs = make(map[string]bool)
+			}
+			e.pendingSyncs[gameID] = true
+		}
+		e.mu.Unlock()
+		if changing {
+			return nil, ErrSyncQueued
+		}
 		return nil, err
 	}
 	if err == nil && held {
 		return nil, ErrHeld
 	}
 	e.mu.Lock()
+	if e.topologyMutations[gameID] {
+		if e.pendingSyncs == nil {
+			e.pendingSyncs = make(map[string]bool)
+		}
+		e.pendingSyncs[gameID] = true
+		e.mu.Unlock()
+		return nil, ErrSyncQueued
+	}
 	if e.activeSyncs[gameID] {
 		e.pendingSyncs[gameID] = true
 		e.mu.Unlock()
@@ -305,42 +370,7 @@ func (e *Engine) SyncGame(ctx context.Context, gameID string, onlinePeers []Peer
 		}
 		e.mu.Unlock()
 		if rerun {
-			e.Log("info", fmt.Sprintf("running queued follow-up sync for %s", gameID))
-			// Fresh context: the queued requester's may already be gone.
-			go func() {
-				defer func() {
-					e.mu.Lock()
-					if e.followUps[gameID]--; e.followUps[gameID] <= 0 {
-						delete(e.followUps, gameID)
-					}
-					e.mu.Unlock()
-				}()
-				ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-				defer cancel()
-
-				// Resolve peers now rather than reusing the list the earlier
-				// sync started with. That list describes the moment this
-				// follow-up was queued behind, which can be minutes old: a
-				// device may have dropped, come back on a different address,
-				// or moved between LAN and relay. Syncing a queued change to
-				// the wrong address fails in a goroutine nobody is watching,
-				// and the caller was told "queued and will sync right after".
-				peers := onlinePeers
-				if e.OnlinePeers != nil {
-					peers = e.OnlinePeers()
-				}
-				if len(peers) == 0 {
-					// Say so. Returning quietly here is indistinguishable from
-					// a completed sync, and the change simply never left.
-					e.Log("warn", fmt.Sprintf(
-						"queued follow-up sync for %s found no reachable devices — "+
-							"it will go out on the next sync", gameID))
-					return
-				}
-				if _, err := e.SyncGame(ctx, gameID, peers); err != nil {
-					e.Log("warn", fmt.Sprintf("queued follow-up sync for %s: %v", gameID, err))
-				}
-			}()
+			e.launchQueuedSync(gameID, onlinePeers)
 		}
 	}()
 
@@ -774,7 +804,11 @@ func (e *Engine) SyncWithPeer(ctx context.Context, gameID string, peer Peer) (Re
 			delete(deleted, path)
 		}
 	}
-	decision := ComputeWithDeletions(localManifest, remoteData.Manifest, lineageFiles, lineageDirs, agreedHash, deleted)
+	//
+	// The base goes in as the conflict check above read it: a save here that
+	// differs from it only by the deletions the peer asked for is the side
+	// that has not moved (directionBase).
+	decision := ComputeWithDeletions(localManifest, remoteData.Manifest, lineageFiles, lineageDirs, directionBase(agreedHash, judged, localManifest), deleted)
 
 	// The peer asked this device to pull, and this device would answer by
 	// asking it to pull again, with neither side changed since: the two
@@ -832,6 +866,12 @@ func (e *Engine) SyncWithPeer(ctx context.Context, gameID string, peer Peer) (Re
 			e.registerConflict(gameID, peer, localManifest, remoteData)
 			return Result{Status: "conflict", PeerID: peer.ID, PeerName: peer.Name}, nil
 		}
+	}
+
+	// Deleting here what the peer no longer has: only if it still does not
+	// (peermoved.go). Nothing has been changed yet; SyncGame runs it again.
+	if e.peerRegainedDeletions(ctx, gameID, peer, query, ignoreRules, decision) {
+		return Result{Status: "peer_busy", PeerID: peer.ID, PeerName: peer.Name}, nil
 	}
 
 	// Nothing below is about files arriving, only about local files leaving.
@@ -1161,6 +1201,16 @@ func (e *Engine) AddConfirmedLineage(gameID, peerID string, files []string) {
 // A location this device does not have is ignored rather than recorded
 // against the main folder, which is the mistake this exists to stop.
 func (e *Engine) AddConfirmedLineageForRoot(gameID, peerID, root string, files []string) {
+	e.addConfirmedLineageForRoot(gameID, peerID, root, 0, files)
+}
+
+// AddConfirmedLineageForMappedRoot binds fast-path acknowledgement to the
+// recipient's current root incarnation, including the SQLite write.
+func (e *Engine) AddConfirmedLineageForMappedRoot(gameID, peerID, root string, mappedMs int64, files []string) {
+	e.addConfirmedLineageForRoot(gameID, peerID, root, mappedMs, files)
+}
+
+func (e *Engine) addConfirmedLineageForRoot(gameID, peerID, root string, mappedMs int64, files []string) {
 	if len(files) == 0 {
 		return
 	}
@@ -1194,8 +1244,14 @@ func (e *Engine) AddConfirmedLineageForRoot(gameID, peerID, root string, files [
 	// excluded file as shared, then as deleted, and propagate that.
 	merged = filterPathList(merged, e.rulesFor(gameID))
 	sort.Strings(merged)
-	if err := e.Store.SetSyncStateForRoot(gameID, peerID, root, merged, existingDirs); err != nil {
-		e.Log("warn", fmt.Sprintf("recording confirmed lineage failed: %v", err))
+	if mappedMs > 0 {
+		if _, err := e.Store.SetSyncStateForRootIfMapped(gameID, peerID, root, mappedMs, merged, existingDirs); err != nil {
+			e.Log("warn", fmt.Sprintf("recording confirmed lineage failed: %v", err))
+		}
+	} else if root == delta.PrimaryRoot {
+		if err := e.Store.SetSyncStateForRoot(gameID, peerID, root, merged, existingDirs); err != nil {
+			e.Log("warn", fmt.Sprintf("recording confirmed lineage failed: %v", err))
+		}
 	}
 }
 
@@ -1327,6 +1383,13 @@ func (e *Engine) RefreshLineage(ctx context.Context, gameID string, peer Peer) {
 		return
 	}
 	isFile, _ := delta.ResolveLocalSaveFilePath(game.SavePath)
+	// Capture the LOCAL root generations before the remote manifest request.
+	// A root remapped during that asynchronous request must not inherit its
+	// predecessor's lineage or agreed hash.
+	rootGenerations, err := e.Store.GameRootsMappedSince(gameID)
+	if err != nil {
+		return
+	}
 	remoteData, err := e.Transport.FetchManifest(ctx, peer, gameID, ManifestQuery{
 		Name: game.Name, SavePath: game.SavePath, IsFile: isFile,
 		AppID: game.AppID, CoverURL: game.CoverURL,
@@ -1341,7 +1404,7 @@ func (e *Engine) RefreshLineage(ctx context.Context, gameID string, peer Peer) {
 		return
 	}
 	e.persistLineage(gameID, peer.ID, local, remoteData.Manifest)
-	rootsAgree := e.refreshRootLineage(ctx, gameID, remoteData, peer)
+	rootsAgree := e.refreshRootLineage(ctx, gameID, remoteData, peer, rootGenerations)
 	// Peer finished pulling: if both sides now hash identically, that's a
 	// verified convergence — ratchet the merge-base. It is also the moment
 	// the sync this side started actually finished, on both sides, checked
@@ -1385,7 +1448,7 @@ func (e *Engine) notifySyncConfirmed(gameID string) {
 //
 // It reports whether every shared location holds the same on both sides; one
 // that could not be read does not count as agreeing.
-func (e *Engine) refreshRootLineage(ctx context.Context, gameID string, remoteData ManifestResponse, peer Peer) bool {
+func (e *Engine) refreshRootLineage(ctx context.Context, gameID string, remoteData ManifestResponse, peer Peer, expected map[string]int64) bool {
 	agree := true
 	for _, sr := range e.sharedRoots(gameID, remoteData) {
 		local, err := e.ReadManifest(ctx, gameID, sr.root.Path)
@@ -1393,17 +1456,29 @@ func (e *Engine) refreshRootLineage(ctx context.Context, gameID string, remoteDa
 			agree = false
 			continue
 		}
-		e.persistRootLineage(gameID, peer.ID, sr.root.Name, local, sr.remote)
+		// Missing in the snapshot is either an unmapped root or a legacy root
+		// without a timestamp. The conditional Store write distinguishes these
+		// atomically using the current root row and generation (zero for legacy).
+		version := expected[sr.root.Name]
+		files, dirs := e.rootLineagePaths(gameID, peer.ID, sr.root.Name, local, sr.remote)
+		hash := ""
 		if local.RootHash(delta.PrimaryRoot) == sr.remote.RootHash(delta.PrimaryRoot) {
-			_ = e.Store.SetAgreedHashForRoot(gameID, peer.ID, sr.root.Name,
-				local.RootHash(delta.PrimaryRoot))
+			hash = local.RootHash(delta.PrimaryRoot)
 		} else {
+			agree = false
+		}
+		committed, err := e.Store.CommitRefreshedRootLineage(gameID, peer.ID, sr.root.Name, version, files, dirs, hash)
+		if err != nil {
+			e.Log("warn", fmt.Sprintf("refresh lineage for the %q location failed: %v", sr.root.Name, err))
+			agree = false
+		} else if !committed {
+			// Root removed/re-added (or remapped) while this asynchronous
+			// request was in flight: the old manifests cannot authorize lineage.
 			agree = false
 		}
 	}
 	return agree
 }
-
 func (e *Engine) registerConflict(gameID string, peer Peer, localManifest delta.Manifest, remoteData ManifestResponse) {
 	e.mu.Lock()
 	_, already := e.activeConflicts[gameID]
@@ -1869,14 +1944,20 @@ func (e *Engine) pullFiles(ctx context.Context, peer Peer, gameID string, game s
 	// its own disk, which under load is exactly when the window is widest.
 	// We already know what we wrote, so we say so.
 	if !adoptingRemote(intent) {
-		e.Transport.ReportSyncEvent(peer, gameID, "sync-complete", map[string]any{
+		report := map[string]any{
 			"peerName": deviceName, "direction": "upload", "pulledFiles": pulled,
 			// Which save location they were written into. The paths are relative
 			// to it, and recorded against the main save folder they name files
 			// that are not there. Empty for the main folder; older versions leave
 			// it out, which reads the same.
 			"root": root.Name,
-		})
+		}
+		if root.Name != delta.PrimaryRoot {
+			if generation := remoteData.RootMappedMs[root.Name]; generation != 0 {
+				report["mappedMs"] = generation
+			}
+		}
+		e.Transport.ReportSyncEvent(peer, gameID, "sync-complete", report)
 	}
 	if len(pulled) > 0 {
 		e.RecordActivity(store.ActivityEvent{GameID: gameID, Kind: store.ActivityReceived, Device: peer.Name,

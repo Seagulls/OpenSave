@@ -188,13 +188,13 @@ func (e *Engine) syncOneRoot(ctx context.Context, gameID string, game store.Game
 			base = remote.RootHash(delta.PrimaryRoot)
 		}
 	}
-	decision := ComputeWithDeletions(local, remote, lineageFiles, lineageDirs, base, deleted)
+	judged := e.unchangedButForPeerDeletions(gameID, sr.root.Name, local, base)
+	decision := ComputeWithDeletions(local, remote, lineageFiles, lineageDirs, directionBase(base, judged, local), deleted)
 	if !decision.HasChanges() {
 		e.persistRootLineage(gameID, peer.ID, sr.root.Name, local, remote)
 		_ = e.Store.SetAgreedHashForRoot(gameID, peer.ID, sr.root.Name, local.RootHash(delta.PrimaryRoot))
 		return nil
 	}
-	judged := e.unchangedButForPeerDeletions(gameID, sr.root.Name, local, base)
 	if DetectConflict(judged, remote, e.lastSyncTimeMs(peer.ID), base) &&
 		!OnlyBehind(judged, remote, lineageFiles) {
 		// Neither side is touched. There is no per-location resolution screen
@@ -217,6 +217,8 @@ func (e *Engine) syncOneRoot(ctx context.Context, gameID string, game store.Game
 		Manifest:     remote,
 		ActiveBranch: remoteData.ActiveBranch,
 		Proto:        remoteData.Proto,
+		// pullFiles echoes this. Dropping it skips named-root immediate ack.
+		RootMappedMs: remoteData.RootMappedMs,
 	}
 
 	if emptiedUnconfirmed(remote.Files, decision, remoteData.DeletionConfirmed) {
@@ -290,7 +292,16 @@ func (e *Engine) syncOneRoot(ctx context.Context, gameID string, game store.Game
 }
 
 func (e *Engine) persistRootLineage(gameID, peerID, root string, local, remote delta.Manifest) {
-	files, dirs := IntersectLineage(local, remote)
+	files, dirs := e.rootLineagePaths(gameID, peerID, root, local, remote)
+	if err := e.Store.SetSyncStateForRoot(gameID, peerID, root, files, dirs); err != nil {
+		e.Log("warn", fmt.Sprintf("persist lineage for the %q location failed: %v", root, err))
+	}
+}
+
+// rootLineagePaths keeps pending deletions and ignore rules consistent across
+// ordinary syncs and asynchronous refreshes, without writing stale state.
+func (e *Engine) rootLineagePaths(gameID, peerID, root string, local, remote delta.Manifest) (files, dirs []string) {
+	files, dirs = IntersectLineage(local, remote)
 	// As persistLineage does for the main folder: a path both held before
 	// that one side holds no longer is a deletion in flight, and its record is
 	// what lets the next sync send it on rather than fetch the file back. The
@@ -306,9 +317,7 @@ func (e *Engine) persistRootLineage(gameID, peerID, root string, local, remote d
 	rules := e.rulesFor(gameID)
 	files = filterPathList(files, rules)
 	dirs = filterPathList(dirs, rules)
-	if err := e.Store.SetSyncStateForRoot(gameID, peerID, root, files, dirs); err != nil {
-		e.Log("warn", fmt.Sprintf("persist lineage for the %q location failed: %v", root, err))
-	}
+	return files, dirs
 }
 
 // contentHashOf is the "has anything about this game changed" value, spanning
